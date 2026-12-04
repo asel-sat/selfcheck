@@ -466,7 +466,9 @@ mark{background:var(--warn-bg);color:inherit;border-radius:3px;padding:0 2px}
       if (hasKeys && !q.key) add('bank', 'warn', 'noKey', n);
       if (q.key && q.options.length && !q.options.some((o) => o.letter === q.key)) add('bank', 'error', 'keyMissing', n, { key: q.key });
       if (/\uFFFD|\?\?\?/.test(qt + q.options.map((o) => o.text).join(' '))) add('k6', 'error', 'badChars', n);
-      if (VISUAL.test(qt)) add('k6', 'info', 'visual', n);
+      const EXTREF = /(according to (the )?(article|text|story|passage|dialogue|interview|expert|lesson|idea of|author)|(in|from) (the )?(article|text|story|passage|tv game|lesson\s*\d)|tip from the article|\p{L}+[’']s story|lesson\s*\d+[a-z]?(?![\p{L}])|в тексте|по тексту|в статье|из статьи|согласно тексту|в рассказе|мәтін бойынша|мәтінде|мақалада)/iu;
+      if (EXTREF.test(qt) && qt.length < 500) add('k4', 'warn', 'extRef', n);
+      if (VISUAL.test(qt)) add('k6', /(look at|посмотрите|см\.|қараңыз)/i.test(qt) ? 'warn' : 'info', 'visual', n);
 
       // --- k4 unclear
       // fill-in-the-blank («вставьте пропущенное слово») is a normal task type: one gap is fine, several gaps get a hint
@@ -519,6 +521,50 @@ mark{background:var(--warn-bg);color:inherit;border-radius:3px;padding:0 2px}
       }
     });
 
+    // --- extra formal checks (1–10)
+    {
+      const W = (x) => (x.toLowerCase().match(/[\p{L}’']+/gu) || []);
+      const STOPX = new Set('the and that this what which with from have does into your their there about would could should sentence question word words correct complete completes choose best following answer option statement является какой какая какое какие выберите правильный ответ вариант қандай дұрыс жауап'.split(' '));
+      const df = new Map(); qs.forEach((q) => new Set([...W(q.text), ...q.options.flatMap((o) => W(o.text))]).forEach((w) => df.set(w, (df.get(w) || 0) + 1)));
+      let longest = 0, keyedN = 0;
+      qs.forEach((q) => {
+        const n = q.num, O = q.options, ki = O.findIndex((o) => o.letter === q.key);
+        const stripQ = q.text.replace(/[“"«][^”"»]*[”"»]/g, ' ');
+        // 5 negation not emphasized
+        if (/(which|what)\s+(\S+\s+){0,3}(is|are|does|do|did|was|were|can)\s*(not|n’t|n't)(?![\p{L}])|(?<![\p{L}])except(?![\p{L}])|(?<![\p{L}])(кроме|не является|не относится|не характерно|қоспағанда)(?![\p{L}])|(?<![\p{L}])емес(?![\p{L}])/u.test(stripQ)) add('k5', 'warn', 'negPlain', n);
+        // 8 mixed script
+        if (/(?=[\p{L}]*[a-zA-Z])(?=[\p{L}]*[а-яёәғқңөұүһі])[\p{L}]{2,}/iu.test(q.text + ' ' + O.map((o) => o.text).join(' '))) add('k6', 'warn', 'mixedScript', n);
+        // 9 typos
+        const all = q.text + ' ' + O.map((o) => o.text).join(' ');
+        if ((all.match(/“/g) || []).length !== (all.match(/”/g) || []).length || (all.match(/\(/g) || []).length !== (all.match(/\)/g) || []).length || (all.match(/«/g) || []).length !== (all.match(/»/g) || []).length) add('k6', 'info', 'typo', n);
+        if (O.length < 4) return;
+        // 4 odd option
+        const L = O.map((o) => o.text.length);
+        if (O.some((o, i) => { const oth = L.filter((_, j) => j !== i); return i !== ki && Math.max(...L) > 12 && (L[i] > 2.2 * Math.max(...oth) || L[i] * 2.5 < Math.min(...oth)); })) add('k2', 'warn', 'oddOpt', n);
+        // 10 numeric order
+        const nums = O.map((o) => (/^[\s\d.,%–-]+$/.test(o.text) ? parseFloat(o.text.replace(/[^\d.]/g, '')) : NaN));
+        if (nums.every((x) => !isNaN(x)) && nums.some((x, i) => i && x < nums[i - 1])) add('k2', 'info', 'numOrder', n);
+        if (ki < 0) return;
+        keyedN++;
+        const key = O[ki].text, oth = O.filter((_, i) => i !== ki).map((o) => o.text);
+        // 1 share where key is the longest
+        if (key.length > Math.max(...oth.map((x) => x.length))) longest++;
+        // 2 rare word from stem echoed only by key
+        const rare = new Set(W(q.text).filter((w) => w.length >= 4 && !STOPX.has(w) && df.get(w) <= 8));
+        const hits = O.map((o) => W(o.text).some((w) => rare.has(w)));
+        if (hits[ki] && hits.filter(Boolean).length === 1) add('k2', 'warn', 'keyEcho', n);
+        // 6 article cue
+        if (/(?<![\p{L}])an\s*(_{2,}|…)/iu.test(q.text) && /^[aeiou]/i.test(key) && oth.every((x) => !/^[aeiou]/i.test(x))) add('k2', 'warn', 'articleCue', n);
+        // 7 key formatted differently
+        const feats = [(x) => /\?\s*$/.test(x), (x) => /\.\s*$/.test(x), (x) => /^\p{Lu}/u.test(x)];
+        if (feats.some((fn) => { const a = O.map((o) => fn(o.text)); return a.filter((v) => v === a[ki]).length === 1; })) add('k2', 'warn', 'keyFormat', n);
+        // 3 key text written in another stem
+        const kt = key.toLowerCase().replace(/[.\s]+$/, '');
+        if (kt.length >= 12) qs.forEach((p) => { if (p.num !== n && p.text.toLowerCase().includes(kt)) add('k7', 'warn', 'keyLeak', [n, p.num]); });
+      });
+      if (keyedN >= 20) { const pct = Math.round(100 * longest / keyedN); add('k2', pct > 35 ? 'warn' : 'info', 'keyLongShare', [], { pct, n: longest, total: keyedN }); }
+    }
+
     // --- k2 key letter skew
     const keyed = qs.filter((q) => q.key);
     if (keyed.length >= 20) {
@@ -536,8 +582,11 @@ mark{background:var(--warn-bg);color:inherit;border-radius:3px;padding:0 2px}
       if (q.options.some((o) => RE_PIC.test(o.text))) { if (txt.has(t)) add('k7', 'warn', 'dupText', [txt.get(t), q.num]); else txt.set(t, q.num); return; }
       if (sig.has(s)) { add('k7', 'error', 'dupFull', [sig.get(s), q.num]); return; }
       sig.set(s, q.num);
-      if (txt.has(t)) add('k7', 'warn', 'dupText', [txt.get(t), q.num]);
-      else txt.set(t, q.num);
+      if (txt.has(t)) {
+        const p = qs.find((x) => x.num === txt.get(t));
+        const A = new Set(p.options.map((o) => norm(o.text))), B = new Set(q.options.map((o) => norm(o.text)));
+        if (jaccard(A, B) >= 0.4) add('k7', 'warn', 'dupText', [txt.get(t), q.num]);
+      } else txt.set(t, q.num);
     });
     const toks = qs.map((q) => tokens(q.text));
     // near-full duplicates: same set of options + very similar question text (typos)
@@ -858,6 +907,7 @@ const MSG = {
   noText:'Нет текста задания (или он слишком короткий)', optCount:'Вариантов ответа: {count}, нужно 5 (формат Univer: 5 вариантов, 1 верный)',
   emptyOpt:'Есть пустой вариант ответа', multiKey:'Отмечено несколько верных ответов, нужен один', noKey:'Не указан верный ответ',
   keyMissing:'Ключ «{key}» не совпадает ни с одним вариантом', badChars:'Нечитаемые символы — проверьте кодировку и формулы',
+  extRef:'Задание ссылается на текст, статью, историю или урок учебника, которых нет в задании — без учебника ответить нельзя',
   visual:'Упоминается рисунок, таблица или схема — убедитесь, что изображение загружено и читается в Univer',
   doubleLetter:'В тексте вариантов есть лишние буквы (например «A. E. …») — в Univer варианты будут с двойной нумерацией',
   blanks:'В вопросе несколько пропусков ({count}). Проверьте, что ясно, какой пропуск заполняет ответ',
@@ -869,6 +919,16 @@ const MSG = {
   doubleNeg:'Возможное двойное отрицание — перефразируйте без «не… не…»',
   dupOpt:'Варианты {a} и {b} совпадают: «{text}»', forbidden:'Запрещенные формулировки в вариантах: {words}',
   combo:'Комбинированный вариант ({letter}): «А и В», «1, 2 и 4», «оба верны» — не рекомендуется',
+  negPlain:'Вопрос с отрицанием (not, except, «кроме», «не является») — выделите отрицание ЗАГЛАВНЫМИ, иначе его пропускают',
+  mixedScript:'В слове смешаны русские и латинские буквы — перепечатайте слово (из-за этого не находятся дубли)',
+  typo:'Непарные кавычки или скобки — проверьте оформление',
+  oddOpt:'Один вариант намного длиннее или короче остальных — возможно, ошибка оформления или подсказка',
+  numOrder:'Числовые варианты не по порядку — расположите их по возрастанию',
+  keyEcho:'Верный ответ повторяет редкое слово из вопроса, а другие варианты нет — это подсказка',
+  articleCue:'Перед пропуском стоит «an», и только верный ответ начинается с гласной — это подсказка',
+  keyFormat:'Верный ответ оформлен не так, как остальные (знак вопроса, точка или заглавная буква) — это выдает ответ',
+  keyLeak:'Верный ответ задания № {a} дословно написан в условии задания № {b} — одно задание подсказывает другое',
+  keyLongShare:'Верный ответ самый длинный в {pct}% заданий ({n} из {total}); норма — не больше 35%',
   keyLong:'Верный ответ ({key}) заметно длиннее остальных — он может выдавать себя',
   keySkew:'Верный ответ «{letter}» стоит в {pct}% заданий — распределите ключи равномернее',
   dupFull:'Задания № {a} и № {b} полностью повторяются — одно нужно заменить',
@@ -888,6 +948,7 @@ const MSG = {
   noText:'Тапсырма мәтіні жоқ (немесе тым қысқа)', optCount:'Жауап нұсқалары саны: {count}, ал 5 болуы керек (Univer форматы: 5 нұсқа, 1 дұрыс)',
   emptyOpt:'Бос жауап нұсқасы бар', multiKey:'Бірнеше дұрыс жауап белгіленген, біреуі болуы керек', noKey:'Дұрыс жауап көрсетілмеген',
   keyMissing:'«{key}» кілті ешбір нұсқаға сәйкес келмейді', badChars:'Оқылмайтын таңбалар бар — кодтауды және формулаларды тексеріңіз',
+  extRef:'Тапсырма оқулықтағы мәтінге, мақалаға, әңгімеге немесе сабаққа сілтейді, бірақ олар тапсырмада жоқ — оқулықсыз жауап беру мүмкін емес',
   visual:'Сурет, кесте немесе сызба аталған — оның Univer-де жүктелгенін және анық көрінетінін тексеріңіз',
   doubleLetter:'Нұсқа мәтінінде артық әріптер бар (мысалы «A. E. …») — Univer-де нұсқалар қос нөмірмен көрінеді',
   blanks:'Сұрақта бірнеше бос орын бар ({count}). Жауап қай бос орынды толтыратыны түсінікті екенін тексеріңіз',
@@ -899,6 +960,16 @@ const MSG = {
   doubleNeg:'Қосарланған терістеу болуы мүмкін — «...емес... емес...» құрылымынсыз қайта тұжырымдаңыз',
   dupOpt:'{a} және {b} нұсқалары бірдей: «{text}»', forbidden:'Нұсқаларда тыйым салынған тұжырымдар: {words}',
   combo:'Құрама нұсқа ({letter}): «А және В», «1, 2 және 4», «екеуі де дұрыс» — ұсынылмайды',
+  negPlain:'Сұрақта терістеу бар (not, except, «емес», «қоспағанда») — терістеуді БАС ӘРІППЕН белгілеңіз, әйтпесе оны байқамай қалады',
+  mixedScript:'Сөзде орыс және латын әріптері араласқан — сөзді қайта теріңіз (сондықтан қайталаулар табылмайды)',
+  typo:'Тырнақшалар немесе жақшалар жұпсыз — рәсімдеуді тексеріңіз',
+  oddOpt:'Бір нұсқа басқаларынан әлдеқайда ұзын немесе қысқа — рәсімдеу қатесі немесе кеңес болуы мүмкін',
+  numOrder:'Сандық нұсқалар ретсіз — оларды өсу ретімен орналастырыңыз',
+  keyEcho:'Дұрыс жауап сұрақтағы сирек сөзді қайталайды, ал басқа нұсқалар қайталамайды — бұл кеңес',
+  articleCue:'Бос орын алдында «an» тұр және тек дұрыс жауап дауысты дыбыстан басталады — бұл кеңес',
+  keyFormat:'Дұрыс жауап басқалардан өзгеше рәсімделген (сұрақ белгісі, нүкте немесе бас әріп) — бұл жауапты аңғартады',
+  keyLeak:'№ {a} тапсырманың дұрыс жауабы № {b} тапсырманың шартында сөзбе-сөз жазылған — бір тапсырма екіншісіне кеңес береді',
+  keyLongShare:'Дұрыс жауап тапсырмалардың {pct}%-ында ең ұзын ({n} / {total}); норма — 35%-дан аспауы',
   keyLong:'Дұрыс жауап ({key}) басқаларынан айтарлықтай ұзын — ол өзін байқатып қоюы мүмкін',
   keySkew:'Дұрыс жауап «{letter}» тапсырмалардың {pct}%-ында — кілттерді біркелкі бөліңіз',
   dupFull:'№ {a} және № {b} тапсырмалар толық қайталанады — біреуін ауыстыру керек',
@@ -1119,7 +1190,7 @@ function run(text, name, sample) {
   // Univer template: the «0» column is filled in by Univer itself, so a file without marked answers is normal — no hint about keys
   if (parsed.meta.mode === 'univer') { res.issues = res.issues.filter((i) => i.code !== 'noKeysAtAll'); res.issues.push(...univerLeftovers(parsed)); }
   res.issues.forEach((i) => { if (CODE_CRIT_EXTRA[i.code]) i.crit = CODE_CRIT_EXTRA[i.code]; });
-  S = { ...S, parsed, res, file: name, sample, manual: {} };
+  S = { ...S, parsed, res, file: name, sample, manual: {}, done: new Set() };
   computeSyl();
   S.header = (!sample && LAST_HDR) ? TestCore.headerFromItems(LAST_HDR) : null; LAST_HDR = null;
   if (S.header && S.header.stage && S.header.stage !== 'Все') parsed.meta.stage = S.header.stage;
@@ -1147,7 +1218,7 @@ function render() {
   if (lastStatus) $('#status').textContent = t(lastStatus.k, { n: lastStatus.n });
   if (!S.res) {
     // до загрузки файла: нарушений 0/9, чек-лист без ответов
-    $('#score').textContent = '0/9'; $('#score').className = 'big';
+    $('#score').textContent = '—'; $('#score').className = 'big';
     $('#scoreSub').textContent = ''; $('#facts').innerHTML = '';
     $('#form').innerHTML = `<tr><th>${t('thN')}</th><th>${t('thQ')}</th><th>${t('thHow')}</th><th>${t('thA')}</th><th>${t('thNote')}</th></tr>` + CRIT.map((c, idx) => { const [name, sub] = c[lang];
       return `<tr><td class="n">${idx + 1}</td><td><div class="crit-name">${esc(name)}</div><div class="crit-sub">(${esc(sub)})</div></td><td class="how">${t('how_' + c.how)}</td><td class="ans">—</td><td></td></tr>`; }).join('');
@@ -1157,9 +1228,25 @@ function render() {
   const states = CRIT.map((c) => ({ c, ...critState(c.id) }));
   const viol = states.filter((s) => s.st === 'bad').length;
   const warnC = states.filter((s) => s.st === 'warn').length;
-  $('#score').textContent = viol + '/9';
-  $('#score').className = 'big ' + (viol ? 'bad' : 'ok');
-  $('#scoreSub').textContent = t('scoreSub', { w: warnC });
+  const manC = states.filter((s) => s.st === 'man').length;
+  S.done = S.done || new Set();
+  const allQ = new Set(states.filter((s) => s.st === 'warn').flatMap((s) => s.w.flatMap((i) => i.nums)));
+  const warnAll = allQ.size; const warnQ = [...allQ].filter((n) => !S.done.has(n)).length;
+  const violQ = new Set(states.filter((s) => s.st === 'bad').flatMap((s) => s.e.flatMap((i) => i.nums))).size;
+  const tile = (bg, bd, fg, label, big, sub, on) => `<div style="flex:1;min-width:150px;padding:14px 16px;border-radius:12px;background:${on ? bg : '#f3f4f6'};border:2px solid ${on ? bd : '#e5e7eb'}"><div style="font-size:13px;font-weight:700;text-transform:uppercase;letter-spacing:.04em;color:${on ? fg : '#6b7280'}">${label}</div><div style="font-family:var(--f-display);font-size:48px;line-height:1.05;color:${on ? fg : '#9ca3af'}">${big}</div><div style="font-size:14px;color:${on ? fg : '#6b7280'};font-weight:600">${sub}</div></div>`;
+  const KZ = lang === 'kz';
+  const crit = (k) => (KZ ? 'критерий' : k % 10 === 1 && k % 100 !== 11 ? 'критерий' : [2, 3, 4].includes(k % 10) && ![12, 13, 14].includes(k % 100) ? 'критерия' : 'критериев');
+  const zad = KZ ? 'тапс.' : 'зад.';
+  $('.score .eyebrow').textContent = KZ ? 'Тексеру қорытындысы' : 'Итог проверки';
+  $('#score').className = '';
+  $('#score').innerHTML = `<div style="display:flex;gap:10px;flex-wrap:wrap;margin:6px 0 4px">`
+    + tile('#fdecec', '#e5484d', '#b42318', KZ ? '✗ Сәйкессіздіктер' : '✗ Нарушения', viol + '<span style="font-size:24px">/9</span>', viol ? `${crit(viol)} · ${violQ} ${zad}` : (KZ ? 'табылған жоқ' : 'не найдено'), viol)
+    + (warnAll && !warnQ ? tile('#e8f6ee', '#2f9e64', '#067647', KZ ? '✓ Тексеру' : '✓ Проверить', 0, KZ ? `барлық ${warnAll} тапсырма пысықталды` : `все ${warnAll} ${zad} отработаны`, 1)
+       : tile('#fff4e0', '#f5b54a', '#9a5b00', KZ ? '⚠ Тексеру' : '⚠ Проверить', warnQ + (warnAll - warnQ ? `<span style="font-size:24px"> / ${warnAll}</span>` : ''), warnQ ? (warnAll - warnQ ? (KZ ? `қалды · пысықталды ${warnAll - warnQ}` : `осталось · отработано ${warnAll - warnQ}`) : `${zad} · ${warnC} ${crit(warnC)}`) : (KZ ? 'жоқ' : 'нет'), warnQ))
+    + tile('#eef2ff', '#8da2fb', '#3538cd', KZ ? '✎ Өзіңіз тексеріңіз' : '✎ Проверить самим', manC, crit(manC) + (KZ ? ' — қолмен' : ' — вручную'), manC)
+    + `</div>`;
+  $('#scoreSub').textContent = '';
+  $('.score').style.flex = '1 1 520px';
   const st = res.stats;
   const lvTxt = st.withLevel ? [1, 2, 3, 4].map((l) => st.levels[l] || 0).join(' / ') : '—';
   $('#facts').innerHTML = [
@@ -1223,7 +1310,7 @@ function renderQ() {
   const byNum = new Map(parsed.questions.map((q) => [q.num, q]));
   const list = res.issues.filter((i) => i.nums.length && (S.sev === 'all' || i.sev === S.sev) && (S.crit === 'all' || i.crit === S.crit));
   const groups = new Map();
-  list.forEach((i) => { const n = i.nums[0]; if (!groups.has(n)) groups.set(n, []); groups.get(n).push(i); if (i.nums[1] != null && (i.code === 'dupFull' || i.code === 'dupText' || i.code === 'similar')) { const m = i.nums[1]; if (!groups.has(m)) groups.set(m, []); groups.get(m).push(i); } });
+  list.forEach((i) => { const n = i.nums[0]; if (!groups.has(n)) groups.set(n, []); groups.get(n).push(i); if (i.nums[1] != null && (i.code === 'dupFull' || i.code === 'dupText' || i.code === 'similar' || i.code === 'keyLeak')) { const m = i.nums[1]; if (!groups.has(m)) groups.set(m, []); groups.get(m).push(i); } });
   const order = { error: 0, warn: 1, info: 2 };
   const nums = [...groups.keys()].sort((a, b) => a - b);
   if (!nums.length) { $('#qlist').innerHTML = `<div class="empty">${list.length || res.issues.length ? t('none') : t('allGood')}</div>`; return; }
@@ -1239,7 +1326,9 @@ function renderQ() {
     const opts = q.options.map((o) => `<div class="opt${o.letter === q.key ? ' key' : ''}${badLetters.has(o.letter) ? ' flag' : ''}"><b>${esc(o.letter)}.</b><span>${esc(o.text)}</span></div>`).join('');
     const meta = [q.key ? `${t('key')}: ${q.key}` : '', q.level ? `${t('level')}: ${q.level}` : ''].filter(Boolean).join(' · ');
     const pills = ['error', 'warn', 'info'].filter((s) => cnt[s]).map((s) => `<span class="tag ${sevCls(s)}">${cnt[s]}</span>`).join('');
-    return `<details class="q"${S.collapsed ? '' : ' open'}><summary><span class="qn">№ ${n}</span><div class="qt">${esc(q.text)}<div class="lines">${lines}</div></div><div class="counts">${pills}</div></summary><div class="body">${opts}${meta ? `<div class="meta">${meta}</div>` : ''}</div></details>`;
+    const need = cnt.error + cnt.warn > 0; const done = S.done && S.done.has(n);
+    const cb = need ? `<label class="donecb" style="display:flex;gap:6px;align-items:center;white-space:nowrap;font-size:13px;font-weight:600;padding:4px 10px;border-radius:999px;border:1px solid ${done ? '#2f9e64' : '#d0d5dd'};background:${done ? '#e8f6ee' : '#fff'};color:${done ? '#067647' : '#344054'};cursor:pointer"><input type="checkbox" data-done="${n}" ${done ? 'checked' : ''} style="width:16px;height:16px;accent-color:#2f9e64">${done ? (lang === 'kz' ? 'Пысықталды' : 'Отработано') : (lang === 'kz' ? 'Белгілеу: пысықталды' : 'Отметить: отработано')}</label>` : '';
+    return `<details class="q"${S.collapsed ? '' : ' open'}${done ? ' style="opacity:.55"' : ''}><summary><span class="qn">№ ${n}</span><div class="qt">${esc(q.text)}<div class="lines">${lines}</div></div><div class="counts" style="display:flex;flex-direction:column;gap:6px;align-items:flex-end">${cb}<div>${pills}</div></div></summary><div class="body">${opts}${meta ? `<div class="meta">${meta}</div>` : ''}</div></details>`;
   }).join('') + (nums.length > LIMIT ? `<div class="empty">+${nums.length - LIMIT}</div>` : '');
 }
 
@@ -1274,7 +1363,7 @@ function report() {
   res.issues.filter((i) => !i.nums.length).forEach((i) => L.push('- ' + msg(i)));
   L.push('', t('rList'));
   const qi = res.issues.filter((i) => i.nums.length && i.sev !== 'info').sort((a, b) => a.nums[0] - b.nums[0]);
-  qi.forEach((i) => { const ci = CRIT.findIndex((c) => c.id === i.crit); L.push(`№ ${i.nums.join(', ')} [${ci >= 0 ? 'К' + (ci + 1) : 'Univer'}, ${t('sev_' + i.sev)}] ${msg(i)}`); });
+  qi.forEach((i) => { const ci = CRIT.findIndex((c) => c.id === i.crit); const dn = S.done && i.nums.every((n) => S.done.has(n)); L.push(`${dn ? '✓ ' : ''}№ ${i.nums.join(', ')} [${ci >= 0 ? 'К' + (ci + 1) : 'Univer'}, ${dn ? (lang === 'kz' ? 'пысықталды' : 'отработано') : t('sev_' + i.sev)}] ${msg(i)}`); });
   L.push('', t('rManual'));
   MANUAL.forEach((k) => L.push(`${S.manual[k] ? t('rDone') : t('rTodo')} ${t('m_' + k).replace(/:$/, '')}`));
   return L.join('\n');
@@ -1290,6 +1379,7 @@ $('#checkPaste').addEventListener('click', () => { const v = $('#paste').value.t
 $('#demo').addEventListener('click', () => { runSample(); setStatus(''); });
 document.querySelectorAll('.chip').forEach((b) => b.addEventListener('click', () => { S.sev = b.dataset.sev; render(); }));
 $('#critSel').addEventListener('change', (e) => { S.crit = e.target.value; renderQ(); });
+document.addEventListener('change', (e) => { const n = e.target.dataset && e.target.dataset.done; if (!n) return; S.done = S.done || new Set(); e.target.checked ? S.done.add(+n) : S.done.delete(+n); const y = window.scrollY; render(); window.scrollTo(0, y); });
 document.addEventListener('click', (e) => { const g = e.target.closest('[data-goto]'); if (g) { S.crit = g.dataset.goto; S.sev = 'all'; render(); $('#q-h').scrollIntoView({ behavior: 'smooth', block: 'start' }); } });
 const setLang = (l) => { lang = l; try { localStorage.setItem('lang', l); } catch (e) {} if (S.sample) runSample(); else render(); };
 $('#lang-ru').addEventListener('click', () => setLang('ru'));
@@ -1522,7 +1612,9 @@ function buildPdf() {
     columnStyles: { 0: { cellWidth: 8, halign: 'center' }, 1: { cellWidth: 82 }, 2: { cellWidth: 22 } },
     didParseCell: (d) => { if (d.section === 'body' && d.column.index === 2) { const st = states[d.row.index].st; d.cell.styles.fontStyle = 'bold'; d.cell.styles.textColor = st === 'bad' ? [180, 35, 44] : st === 'warn' ? [154, 91, 0] : st === 'ok' ? [29, 122, 70] : [74, 90, 117]; } },
   });
-  doc.setFont('DV', 'bold'); doc.setFontSize(11); doc.text(`${t('pTotalV')}: ${viol}/9`, M, y); doc.setFont('DV', 'normal'); y += 7;
+  doc.setFont('DV', 'bold'); doc.setFontSize(11); const chkQ = new Set(states.filter((s) => s.st === 'warn').flatMap((s) => s.w.flatMap((i) => i.nums))); const doneQ = [...chkQ].filter((n) => S.done && S.done.has(n)).length;
+  doc.text(`${t('pTotalV')}: ${viol}/9`, M, y); y += 5; doc.setFont('DV', 'normal'); doc.setFontSize(9.5);
+  doc.text(lang === 'kz' ? `Тексеру керек: ${chkQ.size} тапс. (пысықталды ${doneQ}) · қолмен: ${states.filter((s) => s.st === 'man').length} критерий` : `Требуют проверки: ${chkQ.size} зад. (отработано ${doneQ}) · вручную: ${states.filter((s) => s.st === 'man').length} ${'критери' + (states.filter((s) => s.st === 'man').length === 1 ? 'й' : states.filter((s) => s.st === 'man').length < 5 ? 'я' : 'ев')}`, M, y); doc.setFont('DV', 'normal'); y += 7;
   h(t('pBank'));
   const bankRows = [];
   if (res.stats.levelRows) res.stats.levelRows.forEach((r) => bankRows.push([t('lv' + r.l), `${r.have} / ${r.need}`]));
@@ -1542,7 +1634,7 @@ function buildPdf() {
   const list = res.issues.filter((i) => i.nums.length && i.sev !== 'info').sort((a, b) => a.nums[0] - b.nums[0]);
   tbl({
     head: [[t('pQ'), t('pCr'), t('pMsg'), t('pText')]],
-    body: list.length ? list.map((i) => { const ci = CRIT.findIndex((c) => c.id === i.crit); const q = byNum.get(i.nums[0]); return [i.nums.join(', '), (ci >= 0 ? 'К' + (ci + 1) : 'Univer') + '\n' + t('sev_' + i.sev), msg(i), q ? q.text.slice(0, 220) : '']; }) : [['—', '', t('allGood'), '']],
+    body: list.length ? list.map((i) => { const ci = CRIT.findIndex((c) => c.id === i.crit); const q = byNum.get(i.nums[0]); const dn = S.done && i.nums.every((n) => S.done.has(n)); return [(dn ? '✓ ' : '') + i.nums.join(', '), (ci >= 0 ? 'К' + (ci + 1) : 'Univer') + '\n' + (dn ? (lang === 'kz' ? 'пысықталды' : 'отработано') : t('sev_' + i.sev)), msg(i), q ? q.text.slice(0, 220) : '']; }) : [['—', '', t('allGood'), '']],
     columnStyles: { 0: { cellWidth: 16 }, 1: { cellWidth: 22 }, 2: { cellWidth: 70 } },
   });
   const infos = res.issues.filter((i) => i.nums.length && i.sev === 'info');
